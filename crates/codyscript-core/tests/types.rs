@@ -4,7 +4,7 @@
 
 mod common;
 
-use codyscript_core::{Engine, ErrorCode, Issue, Limits, RunOptions, Value, value};
+use codyscript_core::{Engine, ErrorCode, Issue, Limits, Map, RunOptions, Value, value};
 use common::*;
 
 fn issue(path: &str, message: &str) -> Issue {
@@ -149,6 +149,71 @@ fn a_check_says_at_most_100_problems_and_counts_its_steps() {
     let error = failure(run(&tight, &program));
     assert_eq!(error.code(), ErrorCode::StepLimit);
     assert_eq!(error.path(), "");
+}
+
+#[test]
+fn is_stops_at_the_first_problem_problems_after_the_hundredth() {
+    let wrong: Vec<Value> = (0..1_000).map(|_| value!(1)).collect();
+    let check = |kind: &str| {
+        let mut node =
+            value!({ "val": (Value::Array(wrong.clone())), "type": { "list": "string" } });
+        let list = node.as_object_mut().unwrap().remove("val").unwrap();
+        node.as_object_mut()
+            .unwrap()
+            .insert(kind, value!({ "val": list }));
+        run(&engine(), &node).unwrap()
+    };
+    // The node and its `val`, then the list and its first item: enough to
+    // know it isn't one.
+    let is = check("is");
+    assert_eq!(is.value, false);
+    assert_eq!(is.steps, 2 + 2);
+    // The list, then items until there are 100 problems.
+    let problems = check("problems");
+    assert_eq!(problems.value.as_array().map(Vec::len), Some(100));
+    assert_eq!(problems.steps, 2 + 1 + 100);
+}
+
+#[test]
+fn only_a_question_mark_lets_a_field_be_left_out() {
+    let types = value!({ "MaybeName": "string?", "Anything": "any" });
+    let ty = value!({ "obj": {
+        "a": "any", "b": "null", "c": "Anything", "d": "any?", "e": "MaybeName"
+    } });
+    // `any` and `null` take `null`, but they're still fields it must have.
+    assert_eq!(
+        check(types.clone(), value!({}), ty.clone()),
+        (
+            false,
+            value!([
+                { "path": "", "message": "Missing field \"a\"" },
+                { "path": "", "message": "Missing field \"b\"" },
+                { "path": "", "message": "Missing field \"c\"" }
+            ])
+        )
+    );
+    let nulls = value!({ "a": null, "b": null, "c": null });
+    assert_eq!(check(types, nulls, ty), (true, value!([])));
+}
+
+#[test]
+fn a_long_chain_of_type_names_compiles_and_checks_at_once() {
+    // Each name another's, 20 000 deep, ending in a list: compiling follows
+    // the chain once, and a check doesn't follow it at all. (Following it
+    // anew for each name took minutes.)
+    let mut types = Map::new();
+    for i in 0..20_000 {
+        types.insert(format!("A{i}"), Value::from(format!("A{}", i + 1)));
+    }
+    types.insert("A20000", value!({ "list": "string?" }));
+    let program = value!({
+        "types": (Value::Object(types)),
+        "is": { "val": ["a", null] },
+        "type": "A0"
+    });
+    let result = run(&engine(), &program).unwrap();
+    assert_eq!(result.value, true);
+    assert_eq!(result.steps, 2 + 3);
 }
 
 #[test]

@@ -103,9 +103,9 @@ enum Task<'p> {
     /// variables.
     Invoke(&'p Call, &'p Input),
     /// Make an object of these fields, whose values are on the value stack.
-    Object(&'p [(Arc<str>, Input)]),
+    Object(&'p [(Arc<str>, Input)], &'p Input),
     /// Make a list of the last this many values on the value stack.
-    Array(usize),
+    Array(usize, &'p Input),
     /// Check the value against a type: `is` or `problems`.
     Check(&'p Check, &'p Input),
     /// Run the program's body with the variables on the value stack: a
@@ -287,11 +287,13 @@ impl<'p> Machine<'p, '_> {
                 self.values.push(result);
             }
             Task::Invoke(call, node) => self.invoke(call, node)?,
-            Task::Object(fields) => {
+            Task::Object(fields, node) => {
+                self.shallow_enough(fields.len(), node)?;
                 let object = self.arguments(fields);
                 self.values.push(Value::Object(object));
             }
-            Task::Array(len) => {
+            Task::Array(len, node) => {
+                self.shallow_enough(len, node)?;
                 let at = self.values.len().saturating_sub(len);
                 let items = self.values.drain(at..).collect();
                 self.values.push(Value::Array(items));
@@ -353,14 +355,14 @@ impl<'p> Machine<'p, '_> {
             }
             InputKind::Obj(fields) => {
                 // Like arguments: each field's value in turn, in order.
-                self.tasks.push(Task::Object(fields));
+                self.tasks.push(Task::Object(fields, input));
                 for (_, field) in fields.iter().rev() {
                     self.tasks.push(Task::Resolve(field));
                 }
                 return Ok(());
             }
             InputKind::List(items) => {
-                self.tasks.push(Task::Array(items.len()));
+                self.tasks.push(Task::Array(items.len(), input));
                 for item in items.iter().rev() {
                     self.tasks.push(Task::Resolve(item));
                 }
@@ -474,7 +476,14 @@ impl<'p> Machine<'p, '_> {
         args: &'p [(Arc<str>, Input)],
         body: &'p Input,
     ) -> Result<(), Error> {
-        if self.invocations.len() >= self.max_depth {
+        // A test's `run` isn't a call the program makes: from a test, the
+        // program may nest its calls as deep as when it runs itself. (Only
+        // a test's own body may `run`, so its frame is the first.)
+        let running = self
+            .invocations
+            .first()
+            .is_some_and(|i| i.function.is_none());
+        if self.invocations.len() - usize::from(running) >= self.max_depth {
             let message = format!("Calls nest deeper than {} levels", self.max_depth);
             let tag = node.tag.as_deref();
             return Err(failure(
@@ -505,7 +514,13 @@ impl<'p> Machine<'p, '_> {
     fn check(&mut self, check: &'p Check, node: &'p Input) -> Result<(), Error> {
         let value = self.pop();
         let meter = &mut self.meter;
-        let found = types::problems(self.types, &value, &check.ty, || meter.step())
+        // `is` needs only to know whether there's a problem.
+        let limit = if check.problems {
+            types::MAX_PROBLEMS
+        } else {
+            1
+        };
+        let found = types::problems(self.types, &value, &check.ty, limit, || meter.step())
             .map_err(|stop| self.meter.error(stop, &node.path, node.tag.as_deref()))?;
         self.values.push(if check.problems {
             Value::Array(found.into_iter().map(types::as_value).collect())
@@ -585,6 +600,31 @@ impl<'p> Machine<'p, '_> {
             .pop_if(|task| !matches!(task, Task::EndBlock { .. }))
             .is_some()
         {}
+    }
+
+    /// Whether the last `count` values on the value stack may go in an `obj`
+    /// or `list`: one that nests more than `max_depth` deep can't be built,
+    /// as no program may hold one — copying, comparing, dropping and
+    /// writing values recurse, so that's what keeps them within the stack.
+    /// Fails with `depth_limit` at `node`.
+    fn shallow_enough(&self, count: usize, node: &Input) -> Result<(), Error> {
+        let at = self.values.len().saturating_sub(count);
+        let limit = self.max_depth.saturating_sub(1);
+        if self.values[at..]
+            .iter()
+            .any(|value| nests_deeper(value, limit))
+        {
+            let message = format!("A value nests deeper than {} levels", self.max_depth);
+            let tag = node.tag.as_deref();
+            return Err(failure(
+                ErrorCode::DepthLimit,
+                message,
+                &node.path,
+                tag,
+                None,
+            ));
+        }
+        Ok(())
     }
 
     /// The arguments (or an `obj`'s fields) on the value stack, by name,
@@ -686,12 +726,13 @@ impl<'p> Machine<'p, '_> {
     }
 }
 
-/// How much of a value a failed `expect` shows, at most.
+/// How much of a value a failed `expect` shows, at most: characters.
 const SHOWN: usize = 120;
 
-/// `value` written out for a message, in JSON's notation, cut short past
-/// [`SHOWN`] characters. Walks an explicit stack, and stops once it's long
-/// enough, so no value is too deep or too big to show.
+/// `value` written out for a message, in JSON's notation — `NaN` and the
+/// infinities by name, as JSON has none — cut short past [`SHOWN`]
+/// characters. Walks an explicit stack, and stops once it's long enough,
+/// so no value is too deep or too big to show.
 fn shown(value: &Value) -> String {
     use std::fmt::Write;
     enum Part<'v> {
@@ -701,25 +742,33 @@ fn shown(value: &Value) -> String {
     }
     let mut out = String::new();
     let mut parts = vec![Part::Value(value)];
+    // Characters written, which is what the limit counts.
+    let mut written = 0;
     while let Some(part) = parts.pop() {
-        if out.len() > SHOWN {
+        if written > SHOWN {
             break;
         }
+        let before = out.len();
         match part {
             Part::Text(text) => out.push_str(text),
             Part::Key(key) => {
-                let _ = write!(out, "{key:?}: ");
+                json_string(&mut out, key);
+                out.push_str(": ");
             }
             Part::Value(Value::Null) => out.push_str("null"),
             Part::Value(Value::Bool(b)) => {
                 let _ = write!(out, "{b}");
             }
-            Part::Value(Value::Number(n)) => {
-                let _ = write!(out, "{n}");
-            }
-            Part::Value(Value::String(s)) => {
-                let _ = write!(out, "{s:?}");
-            }
+            Part::Value(Value::Number(n)) => match n.as_f64() {
+                f if f.is_nan() => out.push_str("NaN"),
+                f if f.is_infinite() => {
+                    out.push_str(if f > 0.0 { "Infinity" } else { "-Infinity" })
+                }
+                _ => {
+                    let _ = write!(out, "{n}");
+                }
+            },
+            Part::Value(Value::String(s)) => json_string(&mut out, s),
             Part::Value(Value::Array(items)) => {
                 parts.push(Part::Text("]"));
                 for (i, item) in items.iter().enumerate().rev() {
@@ -743,16 +792,63 @@ fn shown(value: &Value) -> String {
                 out.push('{');
             }
         }
+        written += out[before..].chars().count();
     }
-    if out.len() > SHOWN || !parts.is_empty() {
-        let end = (0..=SHOWN.min(out.len()))
-            .rev()
-            .find(|&i| out.is_char_boundary(i))
-            .unwrap_or(0);
+    if written > SHOWN || !parts.is_empty() {
+        let end = out.char_indices().nth(SHOWN).map_or(out.len(), |(i, _)| i);
         out.truncate(end);
         out.push('…');
     }
     out
+}
+
+/// `text` as a JSON string, quoted and escaped — as much of it as a message
+/// could show.
+fn json_string(out: &mut String, text: &str) {
+    use std::fmt::Write;
+    out.push('"');
+    for c in text.chars().take(SHOWN + 1) {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if c < ' ' => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Whether `value` nests lists and objects more than `limit` deep: `1` has
+/// none, `[[1]]` two. Walks the containers alone (with a stack of its own),
+/// and stops once it's sure.
+fn nests_deeper(value: &Value, limit: usize) -> bool {
+    let container = |value: &&Value| matches!(value, Value::Array(_) | Value::Object(_));
+    if !container(&value) {
+        return false;
+    }
+    let mut pending = vec![(value, 1)];
+    while let Some((value, level)) = pending.pop() {
+        if level > limit {
+            return true;
+        }
+        match value {
+            Value::Array(items) => {
+                pending.extend(items.iter().filter(container).map(|v| (v, level + 1)));
+            }
+            Value::Object(map) => {
+                pending.extend(map.values().filter(container).map(|v| (v, level + 1)));
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// A variable, from the innermost scope that has it.

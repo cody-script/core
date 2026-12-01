@@ -12,7 +12,7 @@ It compiles `codyscript-wasm` to WebAssembly, generates the JavaScript glue
 (with `wasm-bindgen-cli-support`, so no CLI to install), and serves the page
 and the module from memory on 127.0.0.1. In the browser:
 
-1. The title should read `codyscript-wasm 0.12.0, 46 cases`.
+1. The title should read `codyscript-wasm 0.12.1, 46 cases`.
 2. Click **Run all**: every case in the checklist should get a green ✓,
    ending in "✓ all 46 passed". (<http://127.0.0.1:8080/#all> runs them on
    load.) The "Debugging" cases run under a scripted debugger and check

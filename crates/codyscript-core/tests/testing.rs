@@ -121,6 +121,15 @@ fn expect_compares_values_as_values_and_takes_only_booleans_on_its_own() {
     let shown = mismatch(Value::Array(long), value!(1));
     assert!(shown.ends_with('…'), "{shown}");
     assert!(shown.chars().count() < 150, "{shown}");
+    // As JSON writes them, and cut short by characters, not bytes.
+    assert_eq!(
+        mismatch(value!("a\u{7}\n"), value!("x")),
+        r#"Expected "x", got "a\u0007\n""#
+    );
+    let accents = mismatch(Value::from("é".repeat(200)), value!(1));
+    let got = accents.strip_prefix("Expected 1, got ").unwrap();
+    assert_eq!(got.chars().count(), 120 + 1, "{got}");
+    assert!(got.starts_with("\"éé") && got.ends_with("é…"), "{got}");
     // On its own, `true` or `false`, nothing else.
     let falsy = value!({ "tests": { "t": { "do": [{ "expect": { "x": "1 > 2" } }] } }, "do": [] });
     let error = failure(run_test(&engine().compile(&falsy).unwrap(), "t"));
@@ -133,6 +142,49 @@ fn expect_compares_values_as_values_and_takes_only_booleans_on_its_own() {
         error.message(),
         r#""expect" needs a boolean, or "eq" to compare with, got number at /tests/t/do/0/expect"#
     );
+}
+
+#[test]
+fn expect_compares_numbers_exactly() {
+    let holds = |actual: Value, expected: Value| {
+        let program = value!({ "tests": { "t": { "do": [
+            { "expect": { "val": actual }, "eq": { "val": expected } }
+        ] } }, "do": [] });
+        run_test(&engine().compile(&program).unwrap(), "t").is_ok()
+    };
+    assert!(holds(value!(2), value!(2.0)));
+    assert!(holds(value!(0), value!(-0.0)));
+    assert!(holds(
+        value!(9007199254740992u64),
+        value!(9007199254740992.0)
+    ));
+    // 2^53 + 1 isn't 2^53, though as a float it would round to it.
+    assert!(!holds(
+        value!(9007199254740993u64),
+        value!(9007199254740992.0)
+    ));
+    assert!(!holds(value!(u64::MAX), value!(18446744073709551616.0)));
+    assert!(!holds(value!(-3), value!(-3.5)));
+}
+
+#[test]
+fn a_program_nests_calls_as_deep_from_a_test_as_on_its_own() {
+    let program = engine()
+        .compile(&value!({
+            "fn": { "down": { "do": [
+                { "if": { "x": "n > 0" }, "do": [
+                    { "ret": { "call": { "down": { "n": { "x": "n - 1" } } } } }
+                ] },
+                { "ret": { "ref": "n" } }
+            ] } },
+            "tests": { "deepest": { "do": [{ "expect": { "run": { "n": 127 } }, "eq": 0 }] } },
+            "call": { "down": { "n": { "ref": "n" } } }
+        }))
+        .unwrap();
+    // 128 calls deep, all max_depth allows: on its own, and from a test.
+    let alone = program.run_blocking(with_vars(value!({ "n": 127 })));
+    assert_eq!(alone.unwrap().value, 0);
+    assert!(run_test(&program, "deepest").is_ok());
 }
 
 #[test]

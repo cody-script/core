@@ -1351,6 +1351,45 @@ mod stack {
     }
 
     #[test]
+    fn a_program_cant_build_a_value_deeper_than_max_depth() {
+        on_small_stack(|| {
+            // A list in a list, forever: too deep to copy, compare, drop or
+            // write out long before the steps run out.
+            let endless = value!({ "do": [
+                { "set": { "a": null } },
+                { "for": true, "do": [{ "set": { "a": { "list": [{ "ref": "a" }] } } }] }
+            ] });
+            let error = failure(run(&engine(), &endless));
+            assert_eq!(error.code(), ErrorCode::DepthLimit);
+            assert_eq!(
+                error.message(),
+                "A value nests deeper than 128 levels at /do/1/do/0/set/a"
+            );
+            // As deep as max_depth, built; a level more, refused — by `obj`
+            // as by `list`.
+            let nest = |levels: u32, wrap: Value| {
+                value!({ "do": [
+                    { "set": { "a": 1 } },
+                    { "set": { "i": 0 } },
+                    { "for": { "x": (format!("i < {levels}")) }, "do": [
+                        { "set": { "a": wrap } },
+                        { "set": { "i": { "x": "i + 1" } } }
+                    ] },
+                    { "ret": { "x": "i" } }
+                ] })
+            };
+            for wrap in [
+                value!({ "list": [{ "ref": "a" }] }),
+                value!({ "obj": { "a": { "ref": "a" } } }),
+            ] {
+                assert_eq!(run(&engine(), &nest(128, wrap.clone())).unwrap().value, 128);
+                let error = failure(run(&engine(), &nest(129, wrap)));
+                assert_eq!(error.code(), ErrorCode::DepthLimit);
+            }
+        });
+    }
+
+    #[test]
     fn the_deepest_programs_the_default_limit_allows_run_on_a_wasm_sized_stack() {
         on_small_stack(|| {
             let mut blocks = value!(1);
