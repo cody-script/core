@@ -300,11 +300,13 @@ status 400 and these problems, each with a JSON Pointer into the value:
 - **Checking** gives each problem as `{ "path", "message" }`, in the order
   found: in an object, unknown fields, then missing ones, then what's in
   each field it has, in the order its type lists them; a list's items in
-  order. A check stops after 100. Types describe values; they don't
-  convert them: `"5"` isn't a `number`.
+  order. `problems` stops looking after 100, and `is` at the first. Types
+  describe values; they don't convert them: `"5"` isn't a `number`.
 - **A check is steps**: one for each value it looks at, so checking a large
-  value is bounded by `max_steps` like anything else. It walks the value
-  with a stack of its own, so no value is too deep to check.
+  value is bounded by `max_steps` like anything else — and nothing else it
+  does grows with the value: an object's fields are found by name, and
+  unknown ones are looked at only until there are enough problems. It walks
+  the value with a stack of its own, so no value is too deep to check.
 
 ### Tests
 
@@ -345,19 +347,22 @@ CI, a host before it puts a new version to work.
 
 - **`expect`** — `{ "expect": <input> }` needs `true` (a value that isn't
   a boolean is a `type_error`); with `eq`, the two values must be equal:
-  numbers by value (`2` and `2.0`), lists item by item, objects field by
+  numbers by value, exactly (`2` and `2.0` are equal; `9007199254740993`
+  and `9007199254740992.0` aren't), lists item by item, objects field by
   field in any order. Otherwise the run fails with `expectation_failed` at
   the `expect`, saying what it expected and what it got — `Expected 300,
-  got 301` — with values written as JSON, cut short past 120 characters.
+  got 301` — with values written as JSON (`NaN` and `Infinity` by name, as
+  JSON has none), cut short past 120 characters.
   It's an instruction like any other, so a program or a function may use
   one too, to fail loudly when something that must hold doesn't.
 - **`run`** runs the program, from a test, with only the variables it
   names — resolved in order, like a call's arguments — in a scope of its
   own, as a function call does: the program sees none of the test's
   variables, nor the test the program's. Its value is what the program
-  returns. A test may run the program as often as it likes; only a test may
-  `run` (anywhere else it's an `invalid_program`), so a program never runs
-  itself.
+  returns. Its calls may nest as deep as when it runs on its own: `run`
+  isn't one of them. A test may run the program as often as it likes; only
+  a test may `run` (anywhere else it's an `invalid_program`), so a program
+  never runs itself.
 - **A test runs as the program does**: with the host's executors — so it
   can call any function the program declares, and nothing else — and the
   variables, limits and debugger it's given. Its top-level assignments come
@@ -381,7 +386,9 @@ CI, a host before it puts a new version to work.
 - **Numbers** keep the form they were given (an integer stays exact). In
   expressions they are 64-bit floats (`f64`); a result that is a whole
   number within the range of an `i64` is an integer (`1 + 2` is `3`, not
-  `3.0`). Equality is numeric: `1 == 1.0`.
+  `3.0`). Equality is numeric: `1 == 1.0`. (Comparing values — `expect`,
+  `Value`'s `==` — is exact: an integer equals a float only if the float is
+  exactly that whole number.)
 - **Text** compares by Unicode code point, as Rust's `str` does (`'Z' <
   'a'`).
 - **Booleans are strict**, as in Rust: `if` and `for` tests, `!`, `&&` and
@@ -491,8 +498,10 @@ RunResult { value: Value, variables: Map, steps: u64 }
 - **Limits** — `max_steps` (default 100 000) bounds the work a run may do, so
   an endless `for` fails with `step_limit` instead of hanging a worker;
   `max_depth` (default 128) bounds nesting, in the program and in an
-  expression (see the safety model for what raising it costs), and how
-  deeply function calls nest while running (`depth_limit`).
+  expression (see the safety model for what raising it costs), and while
+  running: how deeply function calls nest, and the values a program builds
+  — an `obj` or `list` that would nest a value deeper fails (both
+  `depth_limit`).
 - **Cancellation** — pass a `Signal` in `RunOptions`; `signal.abort()` (or
   `abort_with(reason)`) from anywhere stops the run at its next step with
   `aborted`, and executors receive the signal to stop their own work.
@@ -718,7 +727,12 @@ No program can overflow the stack. Running one doesn't recurse at all: the
 engine is a loop over explicit stacks, however deep the program, and a
 function call is an entry on those stacks, however deep the recursion; nor
 does evaluating or dropping an expression, however long, or checking a
-value against a type, however deep. Recursion can't
+value against a type, however deep. Copying, comparing, dropping and
+writing out a value do recurse, once per level, so no program can build
+one deeper than `max_depth`: an `obj` or `list` that would fails with
+`depth_limit`. (Values the host provides — variables, executors' results —
+are the host's to keep within reach; `codyscript-json` reads no JSON nested
+past 128 levels.) Recursion can't
 grow memory without bound either: calls nest at most `max_depth` deep. Only compiling recurses,
 once per nesting level, so `max_depth` — which the host sets and no program
 can exceed — bounds it. At the default of 128, compiling and running the
@@ -738,6 +752,41 @@ Debugging changes none of this: a debugged run has the same limits, and a
 CodyScript began as a port of the TypeScript package `@cody-script/core`;
 since 0.9 it no longer follows it (see below), and earlier notes mention it
 for history only.
+
+### 0.12.0 → 0.12.1 (fixes)
+
+Fixes found by fuzzing and review. Programs that worked mean what they
+did, apart from the edge cases below:
+
+- **A program can't build a value deeper than `max_depth`.** Since 0.11,
+  `obj` and `list` in a loop or recursion could nest a value without limit,
+  until copying or dropping it overflowed the stack and aborted the
+  process. Now an `obj` or `list` that would nest a value more than
+  `max_depth` levels deep fails with `depth_limit` (`A value nests deeper
+  than 128 levels`), at that node.
+- **A failing `is` stops at its first problem**, so it takes fewer steps;
+  `problems` stops looking after its 100th. And whatever the value, a check
+  does no work that isn't counted: an object's fields are found by name
+  (checking a wide object took time in the square of its width), and its
+  unknown fields are looked at only until there are enough problems (each
+  used to be recorded, then all but 100 dropped).
+- **Only a `?` lets a field be left out.** A field typed `any` or `null`
+  (or a name for one) takes `null`, but must be there: it's `Missing field`
+  otherwise, as the docs said. `any?` and `null?` may be left out.
+- **`expect` and `Value`'s `==` compare numbers exactly**: an integer
+  equals a float only if the float is exactly that whole number. They used
+  to compare the integer rounded to a float, so `9007199254740993` equalled
+  `9007199254740992.0`.
+- **A test's `run` doesn't count as a call** toward `max_depth`: from a
+  test, the program may nest its calls as deep as on its own (a test of a
+  program recursing 127 deep used to fail with `depth_limit`).
+- **A failed `expect` writes values as JSON** (`"\u0007"`, not Rust's
+  `"\u{7}"`; `NaN`, `Infinity` and `-Infinity` by name), cut short after
+  120 characters, not bytes.
+- **Long chains of type names compile in linear time.** Checking that no
+  type is only itself followed every chain anew, for each name: 16,000
+  names took 50 seconds to compile. Each now records where its chain
+  ends, so a check doesn't follow chains either.
 
 ### 0.11 → 0.12 (types and tests)
 

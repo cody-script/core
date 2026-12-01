@@ -174,7 +174,10 @@ closures already work with `async_executor`.
   expressions are a flat arena evaluated the same way. Only compiling
   (validation, the tree, cloning and dropping values) recurses, at most
   `max_depth` deep — every container is depth-checked before it's
-  descended. Don't add recursion over anything a program controls.
+  descended — and so do copying, comparing and dropping values, which is
+  why `obj` and `list` refuse to build one nested deeper than `max_depth`
+  (`shallow_enough`). Don't add recursion over anything a program controls,
+  nor a way to build values that skips that check.
   `tests/engine.rs` runs the deepest default-limit programs on a 1 MiB
   stack (WebAssembly's), and `codyscript-wasm` checks it under wasm32.
   Listing a program's steps (`debug::steps`) walks an explicit stack too.

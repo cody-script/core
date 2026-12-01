@@ -7,7 +7,10 @@ use std::fmt;
 ///
 /// Any `f64` can be held, including `NaN` and the infinities, because some
 /// data formats (YAML, CBOR) can express them; `compile` refuses them in
-/// programs. Equality is numeric: `1 == 1.0`, and `NaN != NaN`.
+/// programs. Equality is numeric and exact: `1 == 1.0`, but an integer
+/// equals a float only if the float is exactly that whole number
+/// (`9007199254740993` isn't `9007199254740992.0`, though rounding the
+/// integer to a float would make it so); `NaN != NaN`.
 #[derive(Clone, Copy)]
 pub struct Number(Repr);
 
@@ -79,9 +82,25 @@ impl PartialEq for Number {
             (Repr::PosInt(a), Repr::PosInt(b)) => a == b,
             (Repr::NegInt(a), Repr::NegInt(b)) => a == b,
             (Repr::PosInt(_), Repr::NegInt(_)) | (Repr::NegInt(_), Repr::PosInt(_)) => false,
-            _ => self.as_f64() == other.as_f64(),
+            (Repr::Float(a), Repr::Float(b)) => a == b,
+            (Repr::PosInt(n), Repr::Float(f)) | (Repr::Float(f), Repr::PosInt(n)) => {
+                whole(f) == Some(i128::from(n))
+            }
+            (Repr::NegInt(n), Repr::Float(f)) | (Repr::Float(f), Repr::NegInt(n)) => {
+                whole(f) == Some(i128::from(n))
+            }
         }
     }
+}
+
+/// `f` as the whole number it is exactly, if it's one an `i128` holds —
+/// which every `u64` and `i64` is — so comparing it with an integer rounds
+/// nothing.
+fn whole(f: f64) -> Option<i128> {
+    // 2^127, the first whole float past i128's range (and NaN, the
+    // infinities and fractions fail one of these).
+    const LIMIT: f64 = 170_141_183_460_469_231_731_687_303_715_884_105_728.0;
+    (f.fract() == 0.0 && (-LIMIT..LIMIT).contains(&f)).then_some(f as i128)
 }
 
 macro_rules! from_unsigned {

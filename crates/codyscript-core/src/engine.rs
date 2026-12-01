@@ -433,7 +433,7 @@ impl CompiledProgram {
         let index = self.root.types.iter().position(|def| def.name == name)?;
         let ty = Type::Named(index);
         // Nothing stops a host's check: it's as big as the value.
-        let found = types::problems(&self.root.types, value, &ty, || {
+        let found = types::problems(&self.root.types, value, &ty, types::MAX_PROBLEMS, || {
             Ok::<(), std::convert::Infallible>(())
         });
         Some(found.unwrap_or_else(|never| match never {}))

@@ -17,7 +17,7 @@ use crate::program::{
     Call, Check, Expect, External, Function, Input, InputKind, Instruction, InstructionKind,
     Program, Test,
 };
-use crate::types::{BUILT_IN, Type, TypeDef};
+use crate::types::{self, BUILT_IN, Obj, Type, TypeDef};
 use crate::value::{Map, Value};
 
 /// Node types by the key that names them, with the other fields each may
@@ -558,38 +558,21 @@ impl Walk<'_> {
                 (Some(ty), Some(list)) => list.push(TypeDef {
                     name: name.to_owned(),
                     ty,
+                    end: 0,
+                    optional: false,
                 }),
                 _ => defs = None,
             }
         }
-        let defs = defs?;
-        let mut ok = true;
-        for (index, def) in defs.iter().enumerate() {
-            let mut seen = vec![index];
-            let mut ty = &def.ty;
-            loop {
-                match ty {
-                    Type::Optional(inner) => ty = inner,
-                    Type::Named(next) if seen.contains(next) => {
-                        if *next == index {
-                            let message = format!(
-                                "Type \"{}\" is only itself: an object, list or map has to hold it",
-                                def.name
-                            );
-                            self.fail(child(&path, &def.name), message);
-                            ok = false;
-                        }
-                        break;
-                    }
-                    Type::Named(next) => {
-                        seen.push(*next);
-                        ty = &defs[*next].ty;
-                    }
-                    _ => break,
-                }
-            }
+        let mut defs = defs?;
+        let looped = types::link(&mut defs);
+        for &index in &looped {
+            let name = &defs[index].name;
+            let message =
+                format!("Type \"{name}\" is only itself: an object, list or map has to hold it");
+            self.fail(child(&path, name), message);
         }
-        ok.then_some(defs)
+        looped.is_empty().then_some(defs)
     }
 
     /// A type: a name — one of [`BUILT_IN`] or one the program declares —
@@ -640,7 +623,7 @@ impl Walk<'_> {
                         _ => fields = None,
                     }
                 }
-                fields.map(Type::Obj)
+                fields.map(|fields| Type::Obj(Box::new(Obj::new(fields))))
             }
             "list" => self
                 .type_expr(inner, &at, depth + 1)
