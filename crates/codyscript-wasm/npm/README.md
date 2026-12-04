@@ -41,9 +41,9 @@ await init({ module_or_path: await readFile(wasmPath) });
 ## API
 
 `compile(program, executors, limits) → Program`, then
-`program.run(variables) → Promise<string>`, as often as needed — or, for a
-program that runs once, `run(program, variables, executors, limits) →
-Promise<string>`, which compiles and runs in one go.
+`program.run(variables, observer?) → Promise<string>`, as often as needed —
+or, for a program that runs once, `run(program, variables, executors,
+limits, observer?) → Promise<string>`, which compiles and runs in one go.
 
 | Argument | |
 |---|---|
@@ -51,13 +51,15 @@ Promise<string>`, which compiles and runs in one go.
 | `variables` | JSON text of an object, or `""`. |
 | `executors` | `{ id: { name: (call) => value, … }, … }` or `null`: each executor an object of the external functions it provides, which a program declares in `ext` (`{ "text": ["trim"] }`) and calls as `text.trim`. A call is `{ op, arg?, input, tag? }` (`op` is the function's own name, `tag` the calling node's); return a JSON value or a promise of one. `undefined` is `null`; throwing or rejecting fails the run with `function_failed`. |
 | `limits` | JSON text like `{"max_steps":10000,"max_depth":64}`, or `""`. |
+| `observer` | Optional: `{ onCall?, onReturn? }`, told of each call of one of the program's own (`fn`) functions as it starts — `{ function, arguments, path, tag?, depth }` — and as it returns — `{ function, value, path, tag?, depth }`: to draw a run as a tree of calls, a span per function. The run is the same with it as without; what they return is ignored. External calls are the executors' to see; a run that fails ends with calls that never returned. |
 
 A run resolves with JSON text, `{"ok":true,"value":…,"variables":…,"steps":…}`
 or `{"ok":false,"error":{"code":…,"message":…,"path":…,"tag"?:…,"issues"?:…}}`
 for any CodyScript error — with `run`, including a program that isn't
 valid or isn't JSON. It rejects only when the arguments are wrong
-(variables or limits that aren't JSON, an executor that isn't an object of
-functions).
+(variables or limits that aren't JSON, an executor or observer that isn't
+an object of functions), or when an observer's function throws: the run
+goes on, then rejects with what it threw.
 
 `compile` throws those: a `CodyScriptError` (an `Error` with the same
 `code`, `message`, `path`, `tag` and `issues`) for a program that isn't

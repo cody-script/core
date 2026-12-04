@@ -12,6 +12,7 @@ use crate::config::RunConfig;
 use crate::debug::{self, Breakpoint, Debugger, Step};
 use crate::error::{Error, Issue};
 use crate::executor::{Executor, ExecutorCall, ExecutorResult, Signal, from_async_fn, from_fn};
+use crate::observe::Observer;
 use crate::program::Program;
 use crate::run;
 use crate::types::{self, Type};
@@ -69,6 +70,8 @@ pub struct RunOptions<'d> {
     pub(crate) breakpoints: Vec<Breakpoint>,
     /// The debugger, in a debugged run.
     pub(crate) debugger: Option<Box<dyn Debugger + 'd>>,
+    /// Told of each CodyScript function's call and return, if set.
+    pub(crate) observer: Option<Box<dyn Observer + 'd>>,
 }
 
 impl<'d> RunOptions<'d> {
@@ -113,6 +116,18 @@ impl<'d> RunOptions<'d> {
         self.debugger = Some(Box::new(debugger));
         self
     }
+
+    /// Tells `observer` of each call of one of the program's functions, as
+    /// it starts and as it returns: its name, arguments, depth and value.
+    /// The run is the same with it as without, and a run without one pays
+    /// nothing for this: its loop is built without the checks. See the
+    /// [`observe`] module.
+    ///
+    /// [`observe`]: crate::observe
+    pub fn with_observer(mut self, observer: impl Observer + 'd) -> Self {
+        self.observer = Some(Box::new(observer));
+        self
+    }
 }
 
 impl From<Variables> for RunOptions<'_> {
@@ -130,7 +145,9 @@ impl fmt::Debug for RunOptions<'_> {
         if self.debugger.is_some() {
             debug.field("breakpoints", &self.breakpoints);
         }
-        debug.finish_non_exhaustive()
+        debug
+            .field("observed", &self.observer.is_some())
+            .finish_non_exhaustive()
     }
 }
 

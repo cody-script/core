@@ -17,6 +17,10 @@
 //! // Or compile and run in one go, for a program run only once:
 //! const once = JSON.parse(await run(programJson, '{"Name":" Ada "}', executors, ""));
 //!
+//! // Either run may be observed: told of each CodyScript function's call
+//! // and return, to draw a trace of them.
+//! await program.run("", { onCall: (call) => {}, onReturn: (ret) => {} });
+//!
 //! // Debugging, with a run configuration: pause at the step tagged "fee",
 //! // then step over to the end.
 //! const config = '{"variables":{"amount":200},"breakpoints":[{"tag":"fee"}]}';
@@ -30,6 +34,7 @@
 use std::rc::Rc;
 
 use codyscript_core::debug::{Action, Breakpoint, Debugger, Pause, Step};
+use codyscript_core::observe::{self, Observer};
 use codyscript_core::{
     BoxError, BoxFuture, CompiledProgram, Engine, Error, Executor, ExecutorCall, ExecutorFuture,
     ExecutorResult, Limits, RunConfig, RunOptions, RunResult, Value, Variables,
@@ -93,13 +98,24 @@ pub struct Program {
 #[wasm_bindgen]
 impl Program {
     /// Runs the program with `variables` (JSON text of an object, or `""`
-    /// for none). Resolves and rejects as the top-level `run` does.
+    /// for none), observed by `observer` if it's given. Resolves and
+    /// rejects as the top-level `run` does.
     #[wasm_bindgen(unchecked_return_type = "Promise<string>")]
-    pub fn run(&self, variables: String) -> Promise {
+    pub fn run(
+        &self,
+        variables: String,
+        #[wasm_bindgen(unchecked_param_type = "RunObserver | undefined")] observer: JsValue,
+    ) -> Promise {
         let compiled = Rc::clone(&self.compiled);
         future_to_promise(async move {
             let variables: Variables = parse_or_default(&variables, "variables")?;
-            let outcome = compiled.run(RunOptions::from(variables)).await;
+            let mut observer = JsObserver::from_js(&observer)?;
+            let mut options = RunOptions::from(variables);
+            if let Some(observer) = observer.as_mut() {
+                options = options.with_observer(observer);
+            }
+            let outcome = compiled.run(options).await;
+            JsObserver::check(observer)?;
             let json = outcome_json(&outcome).map_err(|e| JsError::new(&e.to_string()))?;
             Ok(json.into())
         })
@@ -119,27 +135,53 @@ impl Program {
 ///   is `null`, and throwing (or rejecting) fails the run with
 ///   `function_failed`.
 /// - `limits`: JSON text like `{"max_steps":1000,"max_depth":64}`, or `""`.
+/// - `observer` (optional): `{ onCall?, onReturn? }`, told of each call of
+///   one of the program's own functions as it starts — `{ function,
+///   arguments, path, tag?, depth }` — and as it returns — `{ function,
+///   value, path, tag?, depth }`. The run is the same with it as without:
+///   what they return is ignored, and if one throws, the run goes on and
+///   then rejects with what it threw. A run that fails ends with calls
+///   that never returned.
 ///
 /// Resolves with JSON text: `{"ok":true,"value":…,"variables":…,"steps":…}`,
 /// or `{"ok":false,"error":{…}}` for any CodyScript error (including a
 /// program that isn't JSON). Rejects only when the arguments themselves are
 /// wrong: variables or limits that aren't JSON, an executor that isn't an
-/// object, or a function that isn't one.
+/// object, or a function that isn't one, an observer that isn't an object
+/// of functions, or one that throws.
 #[wasm_bindgen]
 pub async fn run(
     program: String,
     variables: String,
     executors: JsValue,
     limits: String,
+    #[wasm_bindgen(unchecked_param_type = "RunObserver | undefined")] observer: JsValue,
 ) -> Result<String, JsError> {
     let variables: Variables = parse_or_default(&variables, "variables")?;
+    let mut observer = JsObserver::from_js(&observer)?;
     let compiled = compile_program(&program, &executors, &limits)?;
     let outcome = match compiled {
-        Ok(compiled) => compiled.run(RunOptions::from(variables)).await,
+        Ok(compiled) => {
+            let mut options = RunOptions::from(variables);
+            if let Some(observer) = observer.as_mut() {
+                options = options.with_observer(observer);
+            }
+            compiled.run(options).await
+        }
         Err(error) => Err(error),
     };
+    JsObserver::check(observer)?;
     outcome_json(&outcome).map_err(|e| JsError::new(&e.to_string()))
 }
+
+#[wasm_bindgen(typescript_custom_section)]
+const RUN_OBSERVER: &str = r#"
+/** Told of a run's calls of its own functions: see `run`. */
+export interface RunObserver {
+  onCall?(call: { function: string; arguments: Record<string, unknown>; path: string; tag?: string; depth: number }): void;
+  onReturn?(ret: { function: string; value: unknown; path: string; tag?: string; depth: number }): void;
+}
+"#;
 
 /// Lists a program's steps: what a breakpoint can name.
 ///
@@ -552,6 +594,84 @@ async fn ask(on_pause: &Function, pause: &Pause<'_>) -> Result<Reply, BoxError> 
             r#""step_over", "step_into", "continue", "stop" or { action, breakpoints? }"#;
         format!("expected {expected}, got {json}").into()
     })
+}
+
+// ── JavaScript observers ────────────────────────────────────────────────────
+
+/// `{ onCall?, onReturn? }` as an [`Observer`]: each told of its events as
+/// plain objects. The first throw is kept, for the run to reject with once
+/// it's over; an observer can't change the run.
+struct JsObserver {
+    on_call: Option<SendWrapper<Function>>,
+    on_return: Option<SendWrapper<Function>>,
+    failure: Option<BoxError>,
+}
+
+impl JsObserver {
+    /// The observer `value` describes; none for `undefined` or `null`.
+    fn from_js(value: &JsValue) -> Result<Option<Self>, JsError> {
+        if value.is_undefined() || value.is_null() {
+            return Ok(None);
+        }
+        if !value.is_object() {
+            return Err(JsError::new("observer: expected { onCall?, onReturn? }"));
+        }
+        let field = |name: &str| -> Result<Option<SendWrapper<Function>>, JsError> {
+            let f = js_sys::Reflect::get(value, &JsValue::from_str(name))
+                .map_err(|_| JsError::new(&format!("observer: can't read {name}")))?;
+            if f.is_undefined() || f.is_null() {
+                return Ok(None);
+            }
+            f.dyn_into::<Function>()
+                .map(|f| Some(SendWrapper::new(f)))
+                .map_err(|_| JsError::new(&format!("observer: {name} isn't a function")))
+        };
+        Ok(Some(Self {
+            on_call: field("onCall")?,
+            on_return: field("onReturn")?,
+            failure: None,
+        }))
+    }
+
+    /// Rejects with what a callback threw, if one did.
+    fn check(observer: Option<Self>) -> Result<(), JsError> {
+        match observer.and_then(|o| o.failure) {
+            Some(failure) => Err(JsError::new(&format!("observer: {failure}"))),
+            None => Ok(()),
+        }
+    }
+
+    fn tell(&mut self, which: Which, event: &impl Serialize) {
+        let f = match which {
+            Which::Call => &self.on_call,
+            Which::Return => &self.on_return,
+        };
+        let (Some(f), None) = (f, &self.failure) else {
+            return;
+        };
+        let told = codyscript_json::to_string(event)
+            .map_err(BoxError::from)
+            .and_then(|json| JSON::parse(&json).map_err(describe))
+            .and_then(|event| f.call1(&JsValue::NULL, &event).map_err(describe));
+        if let Err(failure) = told {
+            self.failure = Some(failure);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Which {
+    Call,
+    Return,
+}
+
+impl Observer for JsObserver {
+    fn call(&mut self, call: &observe::Call<'_>) {
+        self.tell(Which::Call, call);
+    }
+    fn returned(&mut self, ret: &observe::Return<'_>) {
+        self.tell(Which::Return, ret);
+    }
 }
 
 // ── JavaScript executors ────────────────────────────────────────────────────

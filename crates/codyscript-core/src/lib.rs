@@ -9,6 +9,7 @@ mod engine;
 mod error;
 pub mod executor;
 mod expression;
+pub mod observe;
 mod program;
 mod run;
 mod types;
