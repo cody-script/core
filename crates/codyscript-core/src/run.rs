@@ -18,9 +18,11 @@
 //! stays the same depth however the program nests.
 //!
 //! A debugged run may pause before each step to ask its debugger how to go
-//! on. The loop is built twice, with and without that check, so a run that
-//! isn't debugged doesn't pay for it. A debugged run does nothing at once:
-//! every step is a task of its own, so it can pause before any of them.
+//! on, and an observed one tells its observer of each call and return. The
+//! loop is built for each, with and without those checks, so a run that
+//! isn't debugged or observed doesn't pay for them. A debugged run does
+//! nothing at once: every step is a task of its own, so it can pause before
+//! any of them. (An observed run does what a plain one does at once.)
 
 use std::sync::Arc;
 
@@ -29,6 +31,7 @@ use crate::engine::{Limits, RunOptions, RunResult, Variables};
 use crate::error::{Cause, Details, Error, ErrorCode};
 use crate::executor::{ExecutorCall, Signal};
 use crate::expression::{self, Ast, Fault, Stop};
+use crate::observe::{self, Observer};
 use crate::program::{
     Call, Check, External, Function, Input, InputKind, Instruction, InstructionKind, Program,
 };
@@ -49,6 +52,7 @@ pub(crate) async fn run(
         signal,
         breakpoints,
         debugger,
+        observer,
     } = options;
     let debug = match debugger {
         Some(debugger) => Some(Session::new(program, breakpoints, debugger)?),
@@ -71,14 +75,16 @@ pub(crate) async fn run(
         values: Vec::new(),
         results: Vec::new(),
         debug,
+        observer,
     };
     // The body (or the test) runs in the root scope, so its assignments are
     // the result's variables.
     machine.enter(entry);
-    if machine.debug.is_some() {
-        machine.drive::<true>().await?;
-    } else {
-        machine.drive::<false>().await?;
+    match (machine.debug.is_some(), machine.observer.is_some()) {
+        (false, false) => machine.drive::<false, false>().await?,
+        (false, true) => machine.drive::<false, true>().await?,
+        (true, false) => machine.drive::<true, false>().await?,
+        (true, true) => machine.drive::<true, true>().await?,
     }
     Ok(RunResult {
         value: machine.values.pop().unwrap_or_default(),
@@ -207,20 +213,24 @@ struct Machine<'p, 'd> {
     results: Vec<Value>,
     /// The debugger, in a debugged run.
     debug: Option<Session<'p, 'd>>,
+    /// Told of each function's call and return, in an observed run.
+    observer: Option<Box<dyn Observer + 'd>>,
 }
 
 impl<'p> Machine<'p, '_> {
-    /// Does every task. `DEBUGGED` (whether `debug` is set) builds the loop
-    /// twice, so that only a debugged run has the chance to pause.
-    async fn drive<const DEBUGGED: bool>(&mut self) -> Result<(), Error> {
+    /// Does every task. `DEBUGGED` (whether `debug` is set) and `OBSERVED`
+    /// (whether `observer` is) build the loop four times, so that only a
+    /// debugged run has the chance to pause, and only an observed one tells
+    /// its observer of calls: a plain run's loop has neither.
+    async fn drive<const DEBUGGED: bool, const OBSERVED: bool>(&mut self) -> Result<(), Error> {
         while let Some(task) = self.tasks.pop() {
             if let Task::External(external, node) = task {
                 let value = self.call_external(external, node).await?;
                 self.values.push(value);
             } else if DEBUGGED {
-                self.debug_task(task).await?;
+                self.debug_task::<OBSERVED>(task).await?;
             } else {
-                self.perform::<false>(task)?;
+                self.perform::<false, OBSERVED>(task)?;
             }
         }
         Ok(())
@@ -228,7 +238,7 @@ impl<'p> Machine<'p, '_> {
 
     /// Does `task` in a debugged run — first, if it's a step, letting the
     /// debugging session pause the run, and stop it.
-    async fn debug_task(&mut self, task: Task<'p>) -> Result<(), Error> {
+    async fn debug_task<const OBSERVED: bool>(&mut self, task: Task<'p>) -> Result<(), Error> {
         if let Some(step) = task.step()
             && let Some(session) = self.debug.as_mut()
         {
@@ -238,12 +248,16 @@ impl<'p> Machine<'p, '_> {
                 .before(step, depth, self.meter.steps, frames)
                 .await?;
         }
-        self.perform::<true>(task)
+        self.perform::<true, OBSERVED>(task)
     }
 
     /// Does one task that needs no waiting. In a debugged run (`DEBUGGED`),
-    /// it pushes the steps it would otherwise take at once.
-    fn perform<const DEBUGGED: bool>(&mut self, task: Task<'p>) -> Result<(), Error> {
+    /// it pushes the steps it would otherwise take at once; in an observed
+    /// one (`OBSERVED`), it tells the observer of each call and return.
+    fn perform<const DEBUGGED: bool, const OBSERVED: bool>(
+        &mut self,
+        task: Task<'p>,
+    ) -> Result<(), Error> {
         match task {
             Task::Resolve(input) => self.resolve(input)?,
             Task::List(list) => self.list::<DEBUGGED>(list)?,
@@ -286,7 +300,12 @@ impl<'p> Machine<'p, '_> {
                 let result = self.results.pop().unwrap_or_default();
                 self.values.push(result);
             }
-            Task::Invoke(call, node) => self.invoke(call, node)?,
+            Task::Invoke(call, node) => {
+                self.invoke(call, node)?;
+                if OBSERVED {
+                    self.observe_call();
+                }
+            }
             Task::Object(fields, node) => {
                 self.shallow_enough(fields.len(), node)?;
                 let object = self.arguments(fields);
@@ -299,6 +318,9 @@ impl<'p> Machine<'p, '_> {
                 self.values.push(Value::Array(items));
             }
             Task::EndCall => {
+                if OBSERVED {
+                    self.observe_return();
+                }
                 self.scopes.truncate(self.base);
                 self.invocations.pop();
                 self.base = self.invocations.last().map_or(0, |i| i.base);
@@ -505,6 +527,50 @@ impl<'p> Machine<'p, '_> {
         self.scopes.push(variables);
         self.enter(body);
         Ok(())
+    }
+
+    /// Tells the observer of the call just entered, if it's a function's.
+    /// Kept out of the loop, which observed runs share.
+    #[cold]
+    #[inline(never)]
+    fn observe_call(&mut self) {
+        let (Some(observer), Some(invocation)) = (&mut self.observer, self.invocations.last())
+        else {
+            return;
+        };
+        let Some(function) = invocation.function else {
+            return;
+        };
+        let empty = Variables::new();
+        observer.call(&observe::Call {
+            function: &function.name,
+            arguments: self.scopes.last().unwrap_or(&empty),
+            path: &invocation.call.path,
+            tag: invocation.call.tag.as_deref(),
+            depth: self.invocations.len(),
+        });
+    }
+
+    /// Tells the observer of the value the running function returns (on
+    /// top of the value stack), if it's a function's.
+    #[cold]
+    #[inline(never)]
+    fn observe_return(&mut self) {
+        let (Some(observer), Some(invocation)) = (&mut self.observer, self.invocations.last())
+        else {
+            return;
+        };
+        let Some(function) = invocation.function else {
+            return;
+        };
+        let null = Value::Null;
+        observer.returned(&observe::Return {
+            function: &function.name,
+            value: self.values.last().unwrap_or(&null),
+            path: &invocation.call.path,
+            tag: invocation.call.tag.as_deref(),
+            depth: self.invocations.len(),
+        });
     }
 
     /// `is` or `problems`: the value checked against the type, a step for

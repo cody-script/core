@@ -57,6 +57,9 @@ crates/
                      #   (CompiledProgram::steps); Session, which decides
                      #   before each step whether a run pauses, pauses it,
                      #   and says whether it goes on
+      observe.rs     # Observing calls (pub mod observe): Observer, told
+                     #   of each `fn` function's Call and Return (the
+                     #   machine's `enter_call`/`EndCall`), for traces
       validate.rs    # One walk: shape, finite numbers, depth,
                      #   root-only `fn`/`ext`/`types`/`tests`, what each call
                      #   and type names, the host's functions, `run` only in
@@ -79,6 +82,7 @@ crates/
                      #   (shared with codyscript-json's tests via #[path])
       engine.rs, validate.rs, expression.rs  # begun as ports of the TypeScript tests
       debug.rs       # pausing, stepping, breakpoints, the step list
+      observe.rs     # calls and returns, in order; the run unchanged
       types.rs       # types, is/problems, CompiledProgram::problems
       testing.rs     # tests, expect, run, Test; debugging a test
       data.rs        # format independence: serde tokens, CBOR end to end
@@ -99,8 +103,9 @@ crates/
     tests/text.rs    # every function, from programs; argument errors
   codyscript-wasm/   # WebAssembly bindings (wasm-bindgen); not published.
     src/lib.rs       # compile(program, executors, limits) → Program, and
-                     #   run(program, variables, executors, limits), for
-                     #   JavaScript; executors are objects of JavaScript
+                     #   run(program, variables, executors, limits,
+                     #   observer?), for JavaScript (an observer is
+                     #   { onCall?, onReturn? }); executors are objects of JavaScript
                      #   functions ({ text: { trim } }), bridged via send_wrapper;
                      #   debug(program, config, …, onPause), steps(…),
                      #   check(…) and runConfigSchema() for debugging;
@@ -197,8 +202,19 @@ closures already work with `async_executor`.
   take it — never of its own accord. A debugged run must behave
   exactly as a plain one between pauses — same result, steps, errors — and
   a `Pause` is read-only. Timings vary too much on shared machines to show
-  a few percent: compare instruction counts (Valgrind's cachegrind) before
-  and after touching the loop.
+  a few percent — on a Mac, the same code built in two target directories
+  has measured 40% apart — so compare instruction counts (Valgrind's
+  cachegrind, on Linux) before and after touching the loop.
+- **Observing is the same deal, per call.** An observer
+  (`RunOptions::with_observer`, `observe.rs`) is told of each CodyScript
+  function's call and return, for a host's trace spans. `drive`/`perform`
+  are generic over `OBSERVED` too (four loops), so a plain run's loop has
+  no observer code; the work is in `#[cold]` `observe_call` (after
+  `Task::Invoke`) and `observe_return` (at `Task::EndCall`). It changes
+  nothing about the run, sees
+  only the program's own functions (not external calls, nor a test's
+  `run`), and a failed run leaves calls unreturned. `codyscript-wasm`'s
+  `run`/`Program.run` take `{ onCall?, onReturn? }`.
 - **Everything called is a function.** The root node — any input — may
   carry `fn` (CodyScript functions, each a program itself) and `ext` (the
   host's functions it uses, by executor: `{ "text": ["trim"] }`); both

@@ -10,7 +10,7 @@
 #![cfg(target_arch = "wasm32")]
 
 use codyscript_core::{Engine, ErrorCode, RunOptions, Signal, Value, value};
-use js_sys::{Function, Object, Reflect};
+use js_sys::{Array, Function, Object, Reflect};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use wasm_bindgen_test::wasm_bindgen_test;
@@ -46,9 +46,15 @@ fn executors(entries: &[(&str, &[(&str, Function)])]) -> JsValue {
 
 /// Runs through the exported binding; the outcome, parsed.
 async fn run(program: &str, variables: &str, executors: JsValue, limits: &str) -> Value {
-    let outcome = codyscript_wasm::run(program.into(), variables.into(), executors, limits.into())
-        .await
-        .unwrap_or_else(|_| panic!("run rejected"));
+    let outcome = codyscript_wasm::run(
+        program.into(),
+        variables.into(),
+        executors,
+        limits.into(),
+        JsValue::UNDEFINED,
+    )
+    .await
+    .unwrap_or_else(|_| panic!("run rejected"));
     codyscript_json::from_str(&outcome).unwrap()
 }
 
@@ -251,7 +257,13 @@ async fn compile_errors_limits_and_expressions() {
 #[wasm_bindgen_test]
 async fn wrong_arguments_reject() {
     let run = |variables: &str, executors: JsValue, limits: &str| {
-        codyscript_wasm::run("1".into(), variables.into(), executors, limits.into())
+        codyscript_wasm::run(
+            "1".into(),
+            variables.into(),
+            executors,
+            limits.into(),
+            JsValue::UNDEFINED,
+        )
     };
     assert!(run("{", JsValue::NULL, "").await.is_err());
     assert!(run("[1]", JsValue::NULL, "").await.is_err());
@@ -370,7 +382,7 @@ fn values_are_checked_against_a_programs_types() {
 }
 
 async fn run_compiled(program: &codyscript_wasm::Program, variables: &str) -> Value {
-    let outcome = JsFuture::from(program.run(variables.into()))
+    let outcome = JsFuture::from(program.run(variables.into(), JsValue::UNDEFINED))
         .await
         .unwrap_or_else(|_| panic!("run rejected"));
     codyscript_json::from_str(&outcome.as_string().unwrap()).unwrap()
@@ -437,7 +449,11 @@ async fn wrong_arguments_to_a_compiled_program_throw_or_reject() {
     assert!(codyscript_wasm::compile("1", JsValue::from(3), "").is_err());
 
     let program = codyscript_wasm::compile("1", JsValue::NULL, "").unwrap();
-    assert!(JsFuture::from(program.run("[1]".into())).await.is_err());
+    assert!(
+        JsFuture::from(program.run("[1]".into(), JsValue::UNDEFINED))
+            .await
+            .is_err()
+    );
     assert_eq!(run_compiled(&program, "").await["value"], 1);
 }
 
@@ -451,8 +467,8 @@ async fn runs_of_one_program_may_overlap_and_outlive_it() {
         "",
     )
     .unwrap();
-    let first = JsFuture::from(program.run(r#"{"n":30}"#.into()));
-    let second = JsFuture::from(program.run(r#"{"n":1}"#.into()));
+    let first = JsFuture::from(program.run(r#"{"n":30}"#.into(), JsValue::UNDEFINED));
+    let second = JsFuture::from(program.run(r#"{"n":1}"#.into(), JsValue::UNDEFINED));
     // Freed while both are in flight: they keep what they need.
     drop(program);
     let value = |outcome: Result<JsValue, JsValue>| {
@@ -822,4 +838,70 @@ fn maps_and_numbers_behave_the_same() {
     assert_eq!(map.keys().next(), Some("k0"));
     let v: Value = codyscript_json::from_str("[0.1, 1e21, -0, 18446744073709551615]").unwrap();
     assert_eq!(to_json(&v), "[0.1,1e+21,-0.0,18446744073709551615]");
+}
+
+#[wasm_bindgen_test]
+async fn an_observer_is_told_of_each_call_and_return() {
+    let program = r#"{ "fn": {
+        "fee": { "do": [{ "ret": { "call": { "share": { "amount": { "ref": "amount" } } } } }] },
+        "share": { "x": "amount * 0.03" }
+    }, "call": { "fee": { "amount": 1000 } }, "tag": "the-fee" }"#;
+    let seen = Array::new();
+    let push = |kind: &str| {
+        let f = Function::new_with_args(
+            "event",
+            &format!(
+                "this.push(['{kind}', event.function, event.depth, event.tag ?? null, JSON.stringify(event.arguments ?? event.value)])"
+            ),
+        );
+        f.bind0(&seen)
+    };
+    let (on_call, on_return) = (push("call"), push("return"));
+    let observer = object(&[
+        ("onCall", on_call.as_ref()),
+        ("onReturn", on_return.as_ref()),
+    ]);
+    let outcome = codyscript_wasm::run(
+        program.into(),
+        String::new(),
+        JsValue::NULL,
+        String::new(),
+        observer.into(),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("run rejected"));
+    let outcome: Value = codyscript_json::from_str(&outcome).unwrap();
+    assert_eq!(outcome["value"], 30, "{outcome:?}");
+    let seen: Vec<String> = seen
+        .iter()
+        .map(|e| js_sys::JSON::stringify(&e).unwrap().as_string().unwrap())
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            r#"["call","fee",1,"the-fee","{\"amount\":1000}"]"#,
+            r#"["call","share",2,null,"{\"amount\":1000}"]"#,
+            r#"["return","share",2,null,"30"]"#,
+            r#"["return","fee",1,"the-fee","30"]"#,
+        ]
+    );
+}
+
+#[wasm_bindgen_test]
+async fn an_observer_that_throws_rejects_the_run_once_its_over() {
+    let program = r#"{ "fn": { "two": 2 }, "call": { "two": {} } }"#;
+    let throws = js("throw new Error('nope')");
+    let observer = object(&[("onCall", throws.as_ref())]);
+    let compiled = codyscript_wasm::compile(program, JsValue::NULL, "").expect("compiles");
+    let rejected = JsFuture::from(compiled.run(String::new(), observer.into()))
+        .await
+        .unwrap_err();
+    assert!(format!("{rejected:?}").contains("observer: nope"));
+    // Not an object of functions: refused before it runs.
+    let wrong = object(&[("onCall", &JsValue::from(1))]);
+    assert!(
+        JsFuture::from(compiled.run(String::new(), wrong.into()))
+            .await
+            .is_err()
+    );
 }

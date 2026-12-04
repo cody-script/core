@@ -121,6 +121,7 @@ async fn bindings(c: &mut Criterion) {
                 row.into(),
                 executors.clone(),
                 String::new(),
+                JsValue::UNDEFINED,
             )
         }))
     })
@@ -128,7 +129,9 @@ async fn bindings(c: &mut Criterion) {
     let compiled = Rc::new(codyscript_wasm::compile(&program, executors, "").expect("compiles"));
     c.bench_async_function("wasm/readme/compiled_once", move |b| {
         let compiled = Rc::clone(&compiled);
-        Box::pin(b.iter_future(move || JsFuture::from(compiled.run(row.into()))))
+        Box::pin(
+            b.iter_future(move || JsFuture::from(compiled.run(row.into(), JsValue::UNDEFINED))),
+        )
     })
     .await;
 }
@@ -187,6 +190,7 @@ async fn executor(c: &mut Criterion) {
                     variables.clone(),
                     executors.clone(),
                     String::new(),
+                    JsValue::UNDEFINED,
                 )
             }))
         })

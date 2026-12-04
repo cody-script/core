@@ -712,6 +712,54 @@ assert_eq!(seen, [
 ]);
 ```
 
+## Observing calls
+
+A host can be told of each CodyScript function call as a run makes it — to
+draw the run as a tree of calls, say, a span per function in a trace, with
+the external calls each made (which its executors see anyway) inside. It's
+the [`observe`] module.
+
+- **An observer** is a run option: `RunOptions::new().with_observer(observer)`,
+  then any run as usual (a debugged one too). Its `call` is told of each
+  call of one of the program's `fn` functions as its body is about to run —
+  the function's name, its arguments (the variables its body starts with),
+  the `call`'s path and tag, and how deeply it's nested (1 for a call the
+  program or a test makes itself) — and its `returned`, of the value it
+  returns, with the same name, path, tag and depth. `observe::from_fns`
+  makes one from two closures.
+- **Only the program's own functions.** External calls are the executors'
+  to report; a test's `run` of the program's body is no call (the
+  program's calls under it count from depth 2).
+- **It changes nothing**: an observed run has the same result, steps,
+  limits and errors. A run that fails ends with calls that never returned
+  — the error says where. A run without an observer pays nothing for it:
+  its loop is built without the checks, as a run without a debugger's is.
+- **As data**, an event serializes as `{ function, arguments, path, tag?,
+  depth }` (a call) or `{ function, value, path, tag?, depth }` (a return).
+
+```rust
+use codyscript_core::{Engine, RunOptions, observe, value};
+
+let program = Engine::new().compile(&value!({
+    "fn": {
+        "fee": { "do": [{ "ret": { "call": { "share": { "amount": { "ref": "amount" } } } } }] },
+        "share": { "x": "amount * 0.03" }
+    },
+    "call": { "fee": { "amount": 1000 } }
+})).unwrap();
+
+let mut calls = Vec::new();
+let mut returns = Vec::new();
+let observer = observe::from_fns(
+    |call: &observe::Call<'_>| calls.push((call.function.to_owned(), call.depth)),
+    |ret: &observe::Return<'_>| returns.push((ret.function.to_owned(), ret.value.clone())),
+);
+let result = program.run_blocking(RunOptions::new().with_observer(observer)).unwrap();
+assert_eq!(result.value, 30);
+assert_eq!(calls, [("fee".to_owned(), 1), ("share".to_owned(), 2)]);
+assert_eq!(returns, [("share".to_owned(), value!(30)), ("fee".to_owned(), value!(30))]);
+```
+
 ## Safety model
 
 A program can only call the external functions it declares, and only those
@@ -743,7 +791,8 @@ Raising `max_depth` raises that proportionally: on WebAssembly's 1 MiB stack
 under 500 for debug builds and 1,500 for release.
 
 An executor that panics isn't caught: the panic propagates to whoever polls
-the run, as panics do. The same goes for a debugger, which is host code too.
+the run, as panics do. The same goes for a debugger or an observer, which
+are host code too.
 Debugging changes none of this: a debugged run has the same limits, and a
 `Pause` is a read-only view of the variables.
 
@@ -752,6 +801,16 @@ Debugging changes none of this: a debugged run has the same limits, and a
 CodyScript began as a port of the TypeScript package `@cody-script/core`;
 since 0.9 it no longer follows it (see below), and earlier notes mention it
 for history only.
+
+### 0.12 → 0.13 (observing calls; additive)
+
+Nothing changes for programs, nor for hosts that don't use it. New: an
+**observer** (`RunOptions::with_observer`, the [`observe`] module) is told
+of each CodyScript function's call and return — name, arguments, path,
+tag, depth and value — for drawing a run as a tree of calls (a trace's
+spans). `RunOptions`' `Debug` output says whether a run is observed.
+`codyscript-wasm`'s `Program.run` takes `onCall` and `onReturn` callbacks
+for the same.
 
 ### 0.12.0 → 0.12.1 (fixes)
 
@@ -1062,4 +1121,5 @@ No rules were stored in the 0.1 format, so 0.2 reads only the new one.
 [`Number`]: https://docs.rs/codyscript-core/latest/codyscript_core/struct.Number.html
 [`value!`]: https://docs.rs/codyscript-core/latest/codyscript_core/macro.value.html
 [`debug`]: https://docs.rs/codyscript-core/latest/codyscript_core/debug/index.html
+[`observe`]: https://docs.rs/codyscript-core/latest/codyscript_core/observe/index.html
 [schema]: ../codyscript-json/run-config.schema.json
